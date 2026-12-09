@@ -46,10 +46,21 @@ if (screens.length === 0) {
   throw new Error(`No .scm/.bky pairs found under ${srcRoot}`);
 }
 
-// Locate Blockly plugin scripts under appengine/war/static/js (matches karma.conf.js)
+// Locate the exact Blockly plugins from karma.conf.js under appengine/war/static/js
+const pluginPrefixes = [
+  'scroll-options-',
+  'workspace-search-',
+  'block-dynamic-connection-',
+  'blockly-field-colour-',
+  'workspace-multiselect-',
+];
 const staticJsDir = path.join(aiAppInventorDir, 'appengine/war/static/js');
 const staticJsFiles = fs.existsSync(staticJsDir)
-  ? fs.readdirSync(staticJsDir).filter(f => f.endsWith('.js')).sort().map(f => `/appengine/war/static/js/${f}`)
+  ? fs
+      .readdirSync(staticJsDir)
+      .filter(f => f.endsWith('.js') && pluginPrefixes.some(p => f.startsWith(p)))
+      .sort()
+      .map(f => `/appengine/war/static/js/${f}`)
   : [];
 
 const msgScript = fs.existsSync(path.join(aiAppInventorDir, 'build/blocklyeditor/msg/messages.nocache.js'))
@@ -63,6 +74,9 @@ const mimeTypes = {
   '.css': 'text/css; charset=utf-8',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
 };
 
 const server = http.createServer((req, res) => {
@@ -110,10 +124,6 @@ ${pluginTags}
     };
 
     window.__compileYail = function(scmRaw, bkyXml, fullFormName, screenNames) {
-      const prevWs = Blockly.common.getMainWorkspace();
-      if (prevWs && typeof prevWs.dispose === 'function') {
-        prevWs.dispose();
-      }
       const container = document.getElementById('blocklyContainer');
       container.innerHTML = '';
 
@@ -141,7 +151,9 @@ ${pluginTags}
   }
 
   let relPath = urlPath;
-  if (relPath.startsWith('/static/')) {
+  if (relPath.startsWith('/static/media/')) {
+    relPath = '/build/blocklyeditor/media/' + relPath.slice('/static/media/'.length);
+  } else if (relPath.startsWith('/static/')) {
     relPath = '/appengine/war' + relPath;
   }
   const filePath = path.normalize(path.join(aiAppInventorDir, relPath));
@@ -160,17 +172,17 @@ const port = server.address().port;
 
 const browser = await chromium.launch({ headless: true });
 try {
-  const page = await browser.newPage();
-  page.on('pageerror', err => console.error('PageError:', err));
-  page.on('console', msg => {
-    if (msg.type() === 'error') console.error('ConsoleError:', msg.text());
-  });
-
-  await page.goto(`http://127.0.0.1:${port}/__runner.html`, { waitUntil: 'networkidle' });
-  await page.evaluate(() => window.__waitReady());
-
   const screenNames = screens.map(s => s.screenName);
   for (const scr of screens) {
+    const page = await browser.newPage();
+    page.on('pageerror', err => console.error(`PageError (${scr.screenName}):`, err));
+    page.on('console', msg => {
+      if (msg.type() === 'error') console.error(`ConsoleError (${scr.screenName}):`, msg.text());
+    });
+
+    await page.goto(`http://127.0.0.1:${port}/__runner.html`, { waitUntil: 'networkidle' });
+    await page.evaluate(() => window.__waitReady());
+
     const scmRaw = fs.readFileSync(scr.scmPath, 'utf8');
     const bkyXml = fs.readFileSync(scr.bkyPath, 'utf8');
     const fullFormName = `${pkgName}.${scr.screenName}`;
@@ -179,6 +191,8 @@ try {
       ({ scmRaw, bkyXml, fullFormName, screenNames }) => window.__compileYail(scmRaw, bkyXml, fullFormName, screenNames),
       { scmRaw, bkyXml, fullFormName, screenNames }
     );
+    await page.close();
+
     if (!yail || typeof yail !== 'string' || yail.trim().length === 0) {
       throw new Error(`Empty YAIL returned for ${fullFormName}`);
     }

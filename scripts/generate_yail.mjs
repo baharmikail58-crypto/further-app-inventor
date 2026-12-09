@@ -1,0 +1,158 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import { chromium } from 'playwright';
+
+const [aiAppInventorDir, unpackedAiaDir] = process.argv.slice(2);
+if (!aiAppInventorDir || !unpackedAiaDir) {
+  console.error('Usage: node generate_yail.mjs <appinventor_dir> <unpacked_aia_dir>');
+  process.exit(1);
+}
+
+// Parse youngandroidproject/project.properties
+const propsPath = path.join(unpackedAiaDir, 'youngandroidproject', 'project.properties');
+const propsRaw = fs.readFileSync(propsPath, 'utf8');
+const props = {};
+for (const line of propsRaw.split(/\r?\n/)) {
+  const m = line.match(/^([^=#]+)=(.*)$/);
+  if (m) props[m[1].trim()] = m[2].trim();
+}
+const mainClass = props.main || '';
+const pkgName = mainClass.includes('.') ? mainClass.slice(0, mainClass.lastIndexOf('.')) : '';
+if (!pkgName) {
+  throw new Error(`Could not determine package name from project.properties main=${mainClass}`);
+}
+
+const srcRoot = path.join(unpackedAiaDir, 'src');
+function findScreens(dir) {
+  const results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...findScreens(full));
+    } else if (entry.name.endsWith('.scm')) {
+      const base = entry.name.slice(0, -4);
+      const bkyPath = path.join(dir, `${base}.bky`);
+      if (fs.existsSync(bkyPath)) {
+        results.push({ screenName: base, scmPath: full, bkyPath, yailPath: path.join(dir, `${base}.yail`) });
+      }
+    }
+  }
+  return results;
+}
+
+const screens = findScreens(srcRoot);
+if (screens.length === 0) {
+  throw new Error(`No .scm/.bky pairs found under ${srcRoot}`);
+}
+
+// Serve aiAppInventorDir over HTTP so Blockly/Closure/AppInventor scripts load cleanly
+const mimeTypes = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+};
+
+const server = http.createServer((req, res) => {
+  const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+  if (urlPath === '/__runner.html') {
+    const msgScript = fs.existsSync(path.join(aiAppInventorDir, 'build/blocklyeditor/msg/messages.nocache.js'))
+      ? '/build/blocklyeditor/msg/messages.nocache.js'
+      : '/build/blocklyeditor/msg/messages.js';
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>App Inventor YAIL Generator</title>
+  <script src="${msgScript}"></script>
+  <script src="/lib/closure-compiler/base.js"></script>
+  <script src="/build/blocklyeditor/blockly-all.js"></script>
+  <script src="/build/blocklyeditor/component-types.js"></script>
+  <script src="/blocklyeditor/tests/com/google/appinventor/blocklyeditor/yailgenerators.js"></script>
+  <script src="/blocklyeditor/tests/testCommon.js"></script>
+</head>
+<body>
+  <div id="blocklyDiv" style="width: 800px; height: 600px;"></div>
+  <script>
+    window.__waitReady = async function() {
+      const deadline = Date.now() + 30000;
+      while (Date.now() < deadline) {
+        if (window.Blockly && window.AI && window.AI.Yail && typeof window.processForm === 'function' && typeof window.processBlocks === 'function') {
+          if (typeof window.initComponentTypes === 'function') {
+            window.initComponentTypes();
+          }
+          return true;
+        }
+        await new Promise(r => setTimeout(r, 100));
+      }
+      throw new Error('Timed out waiting for Blockly / AI.Yail globals');
+    };
+    window.__compileYail = function(scmRaw, bkyXml, fullFormName) {
+      const startMarker = '$JSON\\n';
+      const endMarker = '\\n|#';
+      const idx1 = scmRaw.indexOf(startMarker);
+      const idx2 = scmRaw.lastIndexOf(endMarker);
+      const formJson = idx1 >= 0 && idx2 > idx1
+        ? scmRaw.slice(idx1 + startMarker.length, idx2)
+        : scmRaw;
+
+      const ws = Blockly.common.getMainWorkspace() || Blockly.inject('blocklyDiv', {});
+      ws.clear();
+      window.processForm(formJson);
+      window.processBlocks(formJson, bkyXml);
+      return window.AI.Yail.getFormYail(formJson, fullFormName, false, Blockly.common.getMainWorkspace());
+    };
+  </script>
+</body>
+</html>`);
+    return;
+  }
+
+  const filePath = path.normalize(path.join(aiAppInventorDir, urlPath));
+  if (!filePath.startsWith(path.normalize(aiAppInventorDir)) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    res.writeHead(404);
+    res.end('Not found');
+    return;
+  }
+  const ext = path.extname(filePath);
+  res.writeHead(200, { 'Content-Type': mimeTypes[ext] || 'application/octet-stream' });
+  fs.createReadStream(filePath).pipe(res);
+});
+
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+const port = server.address().port;
+
+const browser = await chromium.launch({ headless: true });
+try {
+  const page = await browser.newPage();
+  page.on('pageerror', err => console.error('PageError:', err));
+  page.on('console', msg => {
+    if (msg.type() === 'error') console.error('ConsoleError:', msg.text());
+  });
+
+  await page.goto(`http://127.0.0.1:${port}/__runner.html`, { waitUntil: 'networkidle' });
+  await page.evaluate(() => window.__waitReady());
+
+  for (const scr of screens) {
+    const scmRaw = fs.readFileSync(scr.scmPath, 'utf8');
+    const bkyXml = fs.readFileSync(scr.bkyPath, 'utf8');
+    const fullFormName = `${pkgName}.${scr.screenName}`;
+    console.log(`Generating YAIL for ${fullFormName}...`);
+    const yail = await page.evaluate(
+      ({ scmRaw, bkyXml, fullFormName }) => window.__compileYail(scmRaw, bkyXml, fullFormName),
+      { scmRaw, bkyXml, fullFormName }
+    );
+    if (!yail || typeof yail !== 'string' || yail.trim().length === 0) {
+      throw new Error(`Empty YAIL returned for ${fullFormName}`);
+    }
+    fs.writeFileSync(scr.yailPath, yail, 'utf8');
+    console.log(`Wrote ${scr.yailPath} (${yail.length} bytes)`);
+  }
+} finally {
+  await browser.close();
+  server.close();
+}

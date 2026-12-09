@@ -46,7 +46,16 @@ if (screens.length === 0) {
   throw new Error(`No .scm/.bky pairs found under ${srcRoot}`);
 }
 
-// Serve aiAppInventorDir over HTTP so Blockly/Closure/AppInventor scripts load cleanly
+// Locate Blockly plugin scripts under appengine/war/static/js (matches karma.conf.js)
+const staticJsDir = path.join(aiAppInventorDir, 'appengine/war/static/js');
+const staticJsFiles = fs.existsSync(staticJsDir)
+  ? fs.readdirSync(staticJsDir).filter(f => f.endsWith('.js')).sort().map(f => `/appengine/war/static/js/${f}`)
+  : [];
+
+const msgScript = fs.existsSync(path.join(aiAppInventorDir, 'build/blocklyeditor/msg/messages.nocache.js'))
+  ? '/build/blocklyeditor/msg/messages.nocache.js'
+  : '/build/blocklyeditor/msg/messages.js';
+
 const mimeTypes = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -58,10 +67,13 @@ const mimeTypes = {
 
 const server = http.createServer((req, res) => {
   const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+  if (urlPath === '/favicon.ico') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
   if (urlPath === '/__runner.html') {
-    const msgScript = fs.existsSync(path.join(aiAppInventorDir, 'build/blocklyeditor/msg/messages.nocache.js'))
-      ? '/build/blocklyeditor/msg/messages.nocache.js'
-      : '/build/blocklyeditor/msg/messages.js';
+    const pluginTags = staticJsFiles.map(p => `  <script src="${p}"></script>`).join('\n');
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(`<!DOCTYPE html>
 <html>
@@ -72,26 +84,44 @@ const server = http.createServer((req, res) => {
   <script src="/lib/closure-compiler/base.js"></script>
   <script src="/build/blocklyeditor/blockly-all.js"></script>
   <script src="/build/blocklyeditor/component-types.js"></script>
-  <script src="/blocklyeditor/tests/com/google/appinventor/blocklyeditor/yailgenerators.js"></script>
+${pluginTags}
   <script src="/blocklyeditor/tests/testCommon.js"></script>
 </head>
 <body>
-  <div id="blocklyDiv" style="width: 800px; height: 600px;"></div>
+  <div id="blocklyContainer" style="width: 1024px; height: 768px;"></div>
   <script>
     window.__waitReady = async function() {
       const deadline = Date.now() + 30000;
       while (Date.now() < deadline) {
-        if (window.Blockly && window.AI && window.AI.Yail && typeof window.processForm === 'function' && typeof window.processBlocks === 'function') {
-          if (typeof window.initComponentTypes === 'function') {
-            window.initComponentTypes();
-          }
+        if (
+          window.Blockly &&
+          window.Blockly.BlocklyEditor &&
+          window.AI &&
+          window.AI.Yail &&
+          typeof window.processForm === 'function' &&
+          typeof window.processBlocks === 'function' &&
+          typeof window.initComponentTypes === 'function'
+        ) {
           return true;
         }
         await new Promise(r => setTimeout(r, 100));
       }
       throw new Error('Timed out waiting for Blockly / AI.Yail globals');
     };
-    window.__compileYail = function(scmRaw, bkyXml, fullFormName) {
+
+    window.__compileYail = function(scmRaw, bkyXml, fullFormName, screenNames) {
+      const prevWs = Blockly.common.getMainWorkspace();
+      if (prevWs && typeof prevWs.dispose === 'function') {
+        prevWs.dispose();
+      }
+      const container = document.getElementById('blocklyContainer');
+      container.innerHTML = '';
+
+      const ws = Blockly.BlocklyEditor.create(container, fullFormName, false, false, false);
+      ws.screenList_ = screenNames || [];
+      Blockly.common.setMainWorkspace(ws);
+      window.initComponentTypes();
+
       const startMarker = '$JSON\\n';
       const endMarker = '\\n|#';
       const idx1 = scmRaw.indexOf(startMarker);
@@ -100,8 +130,6 @@ const server = http.createServer((req, res) => {
         ? scmRaw.slice(idx1 + startMarker.length, idx2)
         : scmRaw;
 
-      const ws = Blockly.common.getMainWorkspace() || Blockly.inject('blocklyDiv', {});
-      ws.clear();
       window.processForm(formJson);
       window.processBlocks(formJson, bkyXml);
       return window.AI.Yail.getFormYail(formJson, fullFormName, false, Blockly.common.getMainWorkspace());
@@ -112,7 +140,11 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  const filePath = path.normalize(path.join(aiAppInventorDir, urlPath));
+  let relPath = urlPath;
+  if (relPath.startsWith('/static/')) {
+    relPath = '/appengine/war' + relPath;
+  }
+  const filePath = path.normalize(path.join(aiAppInventorDir, relPath));
   if (!filePath.startsWith(path.normalize(aiAppInventorDir)) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
     res.writeHead(404);
     res.end('Not found');
@@ -137,14 +169,15 @@ try {
   await page.goto(`http://127.0.0.1:${port}/__runner.html`, { waitUntil: 'networkidle' });
   await page.evaluate(() => window.__waitReady());
 
+  const screenNames = screens.map(s => s.screenName);
   for (const scr of screens) {
     const scmRaw = fs.readFileSync(scr.scmPath, 'utf8');
     const bkyXml = fs.readFileSync(scr.bkyPath, 'utf8');
     const fullFormName = `${pkgName}.${scr.screenName}`;
     console.log(`Generating YAIL for ${fullFormName}...`);
     const yail = await page.evaluate(
-      ({ scmRaw, bkyXml, fullFormName }) => window.__compileYail(scmRaw, bkyXml, fullFormName),
-      { scmRaw, bkyXml, fullFormName }
+      ({ scmRaw, bkyXml, fullFormName, screenNames }) => window.__compileYail(scmRaw, bkyXml, fullFormName, screenNames),
+      { scmRaw, bkyXml, fullFormName, screenNames }
     );
     if (!yail || typeof yail !== 'string' || yail.trim().length === 0) {
       throw new Error(`Empty YAIL returned for ${fullFormName}`);

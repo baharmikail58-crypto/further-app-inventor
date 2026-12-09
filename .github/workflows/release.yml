@@ -1,0 +1,90 @@
+name: App Inventor Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Sürüm etiketi (örnek: v1.0.1)'
+        required: true
+        type: string
+      release_notes:
+        description: 'Sürüm notları (isteğe bağlı)'
+        required: false
+        default: 'Yeni sürüm yayınlandı.'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  validate-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Depoyu İndir (Checkout)
+        uses: actions/checkout@v4
+
+      - name: Sürüm Etiketini Belirle
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.version }}"
+          else
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Sürüm: $TAG"
+
+      - name: .aia ve .apk Dosyalarını Doğrula
+        id: check_files
+        run: |
+          shopt -s nullglob
+          AIA_FILES=(*.aia builds/*.aia releases/*.aia)
+          APK_FILES=(*.apk builds/*.apk releases/*.apk)
+
+          echo "Bulunan .aia dosyaları: ${AIA_FILES[*]:-yok}"
+          echo "Bulunan .apk dosyaları: ${APK_FILES[*]:-yok}"
+
+          if [ ${#AIA_FILES[@]} -eq 0 ] && [ ${#APK_FILES[@]} -eq 0 ]; then
+            echo "::error::Repoda yayınlanacak .aia veya .apk dosyası bulunamadı. Dosyaları ana dizine veya builds/ klasörüne ekleyin."
+            exit 1
+          fi
+
+          for f in "${AIA_FILES[@]}"; do
+            echo "$f doğrulanıyor..."
+            unzip -tq "$f"
+            if ! unzip -l "$f" | grep -q "youngandroidproject/project.properties"; then
+              echo "::error::$f geçerli bir MIT App Inventor .aia arşivi değil."
+              exit 1
+            fi
+          done
+
+          for f in "${APK_FILES[@]}"; do
+            echo "$f doğrulanıyor..."
+            unzip -tq "$f"
+            if ! unzip -l "$f" | grep -q "AndroidManifest.xml"; then
+              echo "::error::$f geçerli bir Android .apk paketi değil."
+              exit 1
+            fi
+          done
+
+          FILES_LIST=""
+          for f in "${AIA_FILES[@]}" "${APK_FILES[@]}"; do
+            FILES_LIST+="$f"$'\n'
+          done
+          {
+            echo "files<<EOF"
+            printf "%s" "$FILES_LIST"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: GitHub Release Yayınla
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "Release ${{ steps.meta.outputs.tag }}"
+          body: ${{ github.event_name == 'workflow_dispatch' && inputs.release_notes || format('Otomatik sürüm yayını ({0}).', steps.meta.outputs.tag) }}
+          files: ${{ steps.check_files.outputs.files }}
+          generate_release_notes: true
